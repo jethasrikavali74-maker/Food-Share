@@ -1,0 +1,147 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Helper: signed-in user check
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    // Helper: non-empty string within a reasonable length
+    function isValidString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    // Helper: check if donation listing contains NO private phone/address fields
+    function hasNoPrivateFields(data) {
+      return !('contact' in data)
+        && !('address' in data)
+        && !('phone' in data)
+        && !('email' in data);
+    }
+
+    // ---------------------------------------------------------
+    // 1. User Profiles (private to each signed-in user)
+    // ---------------------------------------------------------
+    match /users/{userId} {
+      allow read, write: if isSignedIn() && request.auth.uid == userId;
+    }
+
+    // ---------------------------------------------------------
+    // 2. Public Food Donations (NO phone numbers or exact addresses)
+    //    - Anyone can view available food
+    //    - Only signed-in users can create
+    //    - Only the donor can edit or delete
+    // ---------------------------------------------------------
+    match /donations/{donationId} {
+      allow read: if true;
+
+      allow create: if isSignedIn()
+        && request.resource.data.donorUid == request.auth.uid
+        && hasNoPrivateFields(request.resource.data)
+        && isValidString(request.resource.data.donorName, 1, 120)
+        && isValidString(request.resource.data.itemName, 1, 160)
+        && isValidString(request.resource.data.foodType, 1, 60)
+        && isValidString(request.resource.data.quantity, 1, 100)
+        && isValidString(request.resource.data.area, 1, 120);
+
+      allow update: if isSignedIn()
+        && resource.data.donorUid == request.auth.uid
+        && request.resource.data.donorUid == resource.data.donorUid
+        && hasNoPrivateFields(request.resource.data);
+
+      allow delete: if isSignedIn()
+        && resource.data.donorUid == request.auth.uid;
+    }
+
+    // ---------------------------------------------------------
+    // 3. Private Donation Contacts (phone number & exact street address)
+    //    - Readable ONLY by the donor OR a requester accepted by the donor
+    //    - Writable/deletable ONLY by the donor
+    // ---------------------------------------------------------
+    match /donationContacts/{donationId} {
+      allow read: if isSignedIn() && (
+        resource.data.donorUid == request.auth.uid ||
+        request.auth.uid in resource.data.acceptedRequesterUids
+      );
+
+      allow create: if isSignedIn()
+        && request.resource.data.donorUid == request.auth.uid
+        && request.resource.data.donationId == donationId
+        && request.resource.data.acceptedRequesterUids is list
+        && request.resource.data.acceptedRequesterUids.size() == 0
+        && isValidString(request.resource.data.contact, 7, 25)
+        && isValidString(request.resource.data.address, 3, 300);
+
+      allow update: if isSignedIn()
+        && resource.data.donorUid == request.auth.uid
+        && request.resource.data.donorUid == resource.data.donorUid
+        && request.resource.data.donationId == resource.data.donationId
+        && request.resource.data.acceptedRequesterUids is list;
+
+      allow delete: if isSignedIn()
+        && resource.data.donorUid == request.auth.uid;
+    }
+
+    // ---------------------------------------------------------
+    // 4. Food Requests & Status (PRIVATE between donor and requester)
+    //    - Read: ONLY the requester OR the donation's donor
+    //    - Create: ONLY signed-in users, must start as 'Pending',
+    //      and donorUid must match the linked donation's real donorUid
+    //    - Update (status changes): ONLY the donor!
+    //    - Delete: requester OR donor
+    // ---------------------------------------------------------
+    match /requests/{requestId} {
+      allow read: if isSignedIn() && (
+        resource.data.requesterUid == request.auth.uid ||
+        (resource.data.donorUid != null && resource.data.donorUid == request.auth.uid)
+      );
+
+      allow create: if isSignedIn()
+        && request.resource.data.requesterUid == request.auth.uid
+        && request.resource.data.status == 'Pending'
+        && isValidString(request.resource.data.requesterName, 1, 120)
+        && isValidString(request.resource.data.foodNeeded, 1, 160)
+        && isValidString(request.resource.data.quantityNeeded, 1, 100)
+        && isValidString(request.resource.data.contact, 7, 25)
+        && (
+          (request.resource.data.donationId == null && request.resource.data.donorUid == null) ||
+          (
+            request.resource.data.donationId is string
+            && exists(/databases/$(database)/documents/donations/$(request.resource.data.donationId))
+            && request.resource.data.donorUid == get(/databases/$(database)/documents/donations/$(request.resource.data.donationId)).data.donorUid
+          )
+        );
+
+      allow update: if isSignedIn()
+        && resource.data.donorUid != null
+        && resource.data.donorUid == request.auth.uid
+        && request.resource.data.donorUid == resource.data.donorUid
+        && request.resource.data.requesterUid == resource.data.requesterUid
+        && request.resource.data.donationId == resource.data.donationId
+        && request.resource.data.status in ['Pending', 'Accepted', 'Collected'];
+
+      allow delete: if isSignedIn() && (
+        resource.data.requesterUid == request.auth.uid ||
+        (resource.data.donorUid != null && resource.data.donorUid == request.auth.uid)
+      );
+    }
+
+    // ---------------------------------------------------------
+    // 5. Contact Form Messages (write-only from website; admin reads in console)
+    // ---------------------------------------------------------
+    match /messages/{messageId} {
+      allow create: if isValidString(request.resource.data.name, 1, 120)
+        && isValidString(request.resource.data.email, 5, 160)
+        && isValidString(request.resource.data.subject, 1, 200)
+        && isValidString(request.resource.data.message, 1, 2000);
+
+      allow read, update, delete: if false;
+    }
+
+    // Default deny everything else
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
